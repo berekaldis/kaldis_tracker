@@ -26,6 +26,30 @@ if (file_exists($envFile)) {
     }
 }
 
+if (!function_exists('parse_target_user_ids')) {
+    /**
+     * Parse a JSON-encoded array of target (mentioned) Telegram user IDs.
+     */
+    function parse_target_user_ids(?string $raw): array
+    {
+        if (empty($raw)) {
+            return [];
+        }
+        $decoded = json_decode($raw, true);
+        if (!is_array($decoded)) {
+            return [];
+        }
+        $ids = [];
+        foreach ($decoded as $id) {
+            $num = (int)$id;
+            if ($num > 0) {
+                $ids[] = $num;
+            }
+        }
+        return array_values(array_unique($ids));
+    }
+}
+
 if (!function_exists('config')) {
     function config(string $key, mixed $default = null): mixed
     {
@@ -38,7 +62,10 @@ if (!function_exists('config')) {
                     if ($key === 'telegram.authorized_user_ids' && is_string($dbVal)) {
                         return array_values(array_filter(array_map('trim', explode(',', $dbVal))));
                     }
-                    if ($key === 'telegram.track_all_messages') {
+                    if ($key === 'telegram.report_admin_chat_ids' && is_string($dbVal)) {
+                        return array_values(array_filter(array_map('trim', explode(',', $dbVal))));
+                    }
+                    if ($key === 'telegram.track_all_messages' || $key === 'telegram.post_summary_to_group' || $key === 'telegram.notify_sender_on_deadline') {
                         return (bool)(int)$dbVal;
                     }
                     if ($key === 'app.retention_days') {

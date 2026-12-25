@@ -184,47 +184,88 @@ class TrackedMessageController
             redirect(url('dashboard'));
         }
 
-        // Fetch roster members active at message_date along with any recorded response
-        $sql = "SELECT m.id AS member_id, 
-                       m.telegram_user_id, 
-                       m.full_name, 
-                       m.username, 
-                       gm.source AS member_source,
-                       gm.joined_at,
-                       gm.left_at,
-                       mr.id AS response_id,
-                       mr.response_telegram_message_id,
-                       mr.response_text,
-                       mr.response_date,
-                       mr.status,
-                       mr.matching_method,
-                       mr.excluded_reason,
-                       mr.reviewed_at
-                FROM group_members gm
-                JOIN members m ON gm.member_id = m.id
-                LEFT JOIN message_responses mr ON mr.tracked_message_id = :tmid AND mr.member_telegram_user_id = m.telegram_user_id
-                WHERE gm.group_id = :gid 
-                  AND gm.joined_at <= :mdate1 
-                  AND (gm.left_at IS NULL OR gm.left_at > :mdate2)
-                  AND m.is_bot = 0
-                  AND m.telegram_user_id != :sender_id
-                ORDER BY 
-                  CASE 
-                    WHEN mr.status = 'replied' THEN 1
-                    WHEN mr.status = 'pending_review' THEN 2
-                    WHEN mr.status = 'unknown' THEN 4
-                    WHEN mr.status = 'excluded' THEN 5
-                    ELSE 3
-                  END,
-                  m.full_name ASC";
+        $targetUserIds = parse_target_user_ids($message['target_member_user_ids'] ?? null);
 
-        $members = Database::fetchAll($sql, [
-            ':tmid' => $messageId,
-            ':gid' => $message['group_id'],
-            ':mdate1' => $message['message_date'],
-            ':mdate2' => $message['message_date'],
-            ':sender_id' => $message['telegram_user_id'],
-        ]);
+        // Fetch roster members (only mentioned users if targeted, otherwise full active group roster)
+        if (!empty($targetUserIds)) {
+            $inPlaceholders = implode(',', array_fill(0, count($targetUserIds), '?'));
+            $sql = "SELECT m.id AS member_id, 
+                           m.telegram_user_id, 
+                           m.full_name, 
+                           m.username, 
+                           COALESCE(gm.source, 'imported') AS member_source,
+                           gm.joined_at,
+                           gm.left_at,
+                           mr.id AS response_id,
+                           mr.response_telegram_message_id,
+                           mr.response_text,
+                           mr.response_date,
+                           mr.status,
+                           mr.matching_method,
+                           mr.excluded_reason,
+                           mr.reviewed_at
+                    FROM members m
+                    LEFT JOIN group_members gm ON gm.member_id = m.id AND gm.group_id = ?
+                    LEFT JOIN message_responses mr ON mr.tracked_message_id = ? AND mr.member_telegram_user_id = m.telegram_user_id
+                    WHERE m.telegram_user_id IN ({$inPlaceholders})
+                      AND m.is_bot = 0
+                      AND m.telegram_user_id != ?
+                    ORDER BY 
+                      CASE 
+                        WHEN mr.status = 'replied' THEN 1
+                        WHEN mr.status = 'pending_review' THEN 2
+                        WHEN mr.status = 'unknown' THEN 4
+                        WHEN mr.status = 'excluded' THEN 5
+                        ELSE 3
+                      END,
+                      m.full_name ASC";
+
+            $members = Database::fetchAll(
+                $sql,
+                array_merge([(int)$message['group_id'], $messageId], $targetUserIds, [(int)$message['telegram_user_id']])
+            );
+        } else {
+            $sql = "SELECT m.id AS member_id, 
+                           m.telegram_user_id, 
+                           m.full_name, 
+                           m.username, 
+                           gm.source AS member_source,
+                           gm.joined_at,
+                           gm.left_at,
+                           mr.id AS response_id,
+                           mr.response_telegram_message_id,
+                           mr.response_text,
+                           mr.response_date,
+                           mr.status,
+                           mr.matching_method,
+                           mr.excluded_reason,
+                           mr.reviewed_at
+                    FROM group_members gm
+                    JOIN members m ON gm.member_id = m.id
+                    LEFT JOIN message_responses mr ON mr.tracked_message_id = :tmid AND mr.member_telegram_user_id = m.telegram_user_id
+                    WHERE gm.group_id = :gid 
+                      AND gm.joined_at <= :mdate1 
+                      AND (gm.left_at IS NULL OR gm.left_at > :mdate2)
+                      AND m.is_bot = 0
+                      AND m.telegram_user_id != :sender_id
+                    ORDER BY 
+                      CASE 
+                        WHEN mr.status = 'replied' THEN 1
+                        WHEN mr.status = 'pending_review' THEN 2
+                        WHEN mr.status = 'unknown' THEN 4
+                        WHEN mr.status = 'excluded' THEN 5
+                        ELSE 3
+                      END,
+                      m.full_name ASC";
+
+            $members = Database::fetchAll($sql, [
+                ':tmid' => $messageId,
+                ':gid' => $message['group_id'],
+                ':mdate1' => $message['message_date'],
+                ':mdate2' => $message['message_date'],
+                ':sender_id' => $message['telegram_user_id'],
+            ]);
+        }
 
         // Compute stats for header summary
         $dashboardCtrl = new DashboardController();
@@ -367,44 +408,83 @@ class TrackedMessageController
             exit;
         }
 
-        $sql = "SELECT m.id AS member_id, 
-                       m.telegram_user_id, 
-                       m.full_name, 
-                       m.username, 
-                       gm.source AS member_source,
-                       mr.id AS response_id,
-                       mr.response_telegram_message_id,
-                       mr.response_text,
-                       mr.response_date,
-                       mr.status,
-                       mr.matching_method,
-                       mr.excluded_reason,
-                       mr.reviewed_at
-                FROM group_members gm
-                JOIN members m ON gm.member_id = m.id
-                LEFT JOIN message_responses mr ON mr.tracked_message_id = :tmid AND mr.member_telegram_user_id = m.telegram_user_id
-                WHERE gm.group_id = :gid 
-                  AND gm.joined_at <= :mdate1 
-                  AND (gm.left_at IS NULL OR gm.left_at > :mdate2)
-                  AND m.is_bot = 0
-                  AND m.telegram_user_id != :sender_id
-                ORDER BY 
-                  CASE 
-                    WHEN mr.status = 'replied' THEN 1
-                    WHEN mr.status = 'pending_review' THEN 2
-                    WHEN mr.status = 'unknown' THEN 4
-                    WHEN mr.status = 'excluded' THEN 5
-                    ELSE 3
-                  END,
-                  m.full_name ASC";
+        $targetUserIds = parse_target_user_ids($message['target_member_user_ids'] ?? null);
 
-        $members = Database::fetchAll($sql, [
-            ':tmid' => $messageId,
-            ':gid' => $message['group_id'],
-            ':mdate1' => $message['message_date'],
-            ':mdate2' => $message['message_date'],
-            ':sender_id' => $message['telegram_user_id'],
-        ]);
+        if (!empty($targetUserIds)) {
+            $inPlaceholders = implode(',', array_fill(0, count($targetUserIds), '?'));
+            $sql = "SELECT m.id AS member_id, 
+                           m.telegram_user_id, 
+                           m.full_name, 
+                           m.username, 
+                           COALESCE(gm.source, 'imported') AS member_source,
+                           mr.id AS response_id,
+                           mr.response_telegram_message_id,
+                           mr.response_text,
+                           mr.response_date,
+                           mr.status,
+                           mr.matching_method,
+                           mr.excluded_reason,
+                           mr.reviewed_at
+                    FROM members m
+                    LEFT JOIN group_members gm ON gm.member_id = m.id AND gm.group_id = ?
+                    LEFT JOIN message_responses mr ON mr.tracked_message_id = ? AND mr.member_telegram_user_id = m.telegram_user_id
+                    WHERE m.telegram_user_id IN ({$inPlaceholders})
+                      AND m.is_bot = 0
+                      AND m.telegram_user_id != ?
+                    ORDER BY 
+                      CASE 
+                        WHEN mr.status = 'replied' THEN 1
+                        WHEN mr.status = 'pending_review' THEN 2
+                        WHEN mr.status = 'unknown' THEN 4
+                        WHEN mr.status = 'excluded' THEN 5
+                        ELSE 3
+                      END,
+                      m.full_name ASC";
+
+            $members = Database::fetchAll(
+                $sql,
+                array_merge([(int)$message['group_id'], $messageId], $targetUserIds, [(int)$message['telegram_user_id']])
+            );
+        } else {
+            $sql = "SELECT m.id AS member_id, 
+                           m.telegram_user_id, 
+                           m.full_name, 
+                           m.username, 
+                           gm.source AS member_source,
+                           mr.id AS response_id,
+                           mr.response_telegram_message_id,
+                           mr.response_text,
+                           mr.response_date,
+                           mr.status,
+                           mr.matching_method,
+                           mr.excluded_reason,
+                           mr.reviewed_at
+                    FROM group_members gm
+                    JOIN members m ON gm.member_id = m.id
+                    LEFT JOIN message_responses mr ON mr.tracked_message_id = :tmid AND mr.member_telegram_user_id = m.telegram_user_id
+                    WHERE gm.group_id = :gid 
+                      AND gm.joined_at <= :mdate1 
+                      AND (gm.left_at IS NULL OR gm.left_at > :mdate2)
+                      AND m.is_bot = 0
+                      AND m.telegram_user_id != :sender_id
+                    ORDER BY 
+                      CASE 
+                        WHEN mr.status = 'replied' THEN 1
+                        WHEN mr.status = 'pending_review' THEN 2
+                        WHEN mr.status = 'unknown' THEN 4
+                        WHEN mr.status = 'excluded' THEN 5
+                        ELSE 3
+                      END,
+                      m.full_name ASC";
+
+            $members = Database::fetchAll($sql, [
+                ':tmid' => $messageId,
+                ':gid' => $message['group_id'],
+                ':mdate1' => $message['message_date'],
+                ':mdate2' => $message['message_date'],
+                ':sender_id' => $message['telegram_user_id'],
+            ]);
+        }
 
         $dashboardCtrl = new DashboardController();
         $stats = $dashboardCtrl->calculateMessageStats($messageId, (int)$message['group_id'], $message['message_date']);
@@ -464,26 +544,45 @@ class TrackedMessageController
             redirect(url('dashboard'));
         }
 
-        // Fetch pending / unreplied members
-        $sql = "SELECT m.full_name, m.username, m.telegram_user_id
-                FROM group_members gm
-                JOIN members m ON gm.member_id = m.id
-                LEFT JOIN message_responses mr ON mr.tracked_message_id = :tmid AND mr.member_telegram_user_id = m.telegram_user_id
-                WHERE gm.group_id = :gid 
-                  AND gm.joined_at <= :mdate1 
-                  AND (gm.left_at IS NULL OR gm.left_at > :mdate2)
-                  AND m.is_bot = 0
-                  AND m.telegram_user_id != :sender_id
-                  AND (mr.status IS NULL OR mr.status = 'unknown')
-                ORDER BY m.full_name ASC";
+        $targetUserIds = parse_target_user_ids($message['target_member_user_ids'] ?? null);
 
-        $pendingMembers = Database::fetchAll($sql, [
-            ':tmid' => $messageId,
-            ':gid' => $message['group_id'],
-            ':mdate1' => $message['message_date'],
-            ':mdate2' => $message['message_date'],
-            ':sender_id' => $message['telegram_user_id'],
-        ]);
+        // Fetch pending / unreplied members (strictly mentioned users if targeted)
+        if (!empty($targetUserIds)) {
+            $inPlaceholders = implode(',', array_fill(0, count($targetUserIds), '?'));
+            $sql = "SELECT m.full_name, m.username, m.telegram_user_id
+                    FROM members m
+                    LEFT JOIN message_responses mr ON mr.tracked_message_id = ? AND mr.member_telegram_user_id = m.telegram_user_id
+                    WHERE m.telegram_user_id IN ({$inPlaceholders})
+                      AND m.is_bot = 0
+                      AND m.telegram_user_id != ?
+                      AND (mr.status IS NULL OR mr.status = 'unknown')
+                    ORDER BY m.full_name ASC";
+
+            $pendingMembers = Database::fetchAll(
+                $sql,
+                array_merge([$messageId], $targetUserIds, [(int)$message['telegram_user_id']])
+            );
+        } else {
+            $sql = "SELECT m.full_name, m.username, m.telegram_user_id
+                    FROM group_members gm
+                    JOIN members m ON gm.member_id = m.id
+                    LEFT JOIN message_responses mr ON mr.tracked_message_id = :tmid AND mr.member_telegram_user_id = m.telegram_user_id
+                    WHERE gm.group_id = :gid 
+                      AND gm.joined_at <= :mdate1 
+                      AND (gm.left_at IS NULL OR gm.left_at > :mdate2)
+                      AND m.is_bot = 0
+                      AND m.telegram_user_id != :sender_id
+                      AND (mr.status IS NULL OR mr.status = 'unknown')
+                    ORDER BY m.full_name ASC";
+
+            $pendingMembers = Database::fetchAll($sql, [
+                ':tmid' => $messageId,
+                ':gid' => $message['group_id'],
+                ':mdate1' => $message['message_date'],
+                ':mdate2' => $message['message_date'],
+                ':sender_id' => $message['telegram_user_id'],
+            ]);
+        }
 
         if (empty($pendingMembers)) {
             flash('info', 'All eligible members have already replied! No reminder needed.');
@@ -577,22 +676,62 @@ class TrackedMessageController
 
         $text .= "\n<i>Generated from Kaldi's Management Portal</i>";
 
-        $tg = new \App\Services\TelegramService();
-        $resp = $tg->sendMessage(
-            $message['telegram_chat_id'],
-            $text,
-            (int)$message['telegram_message_id'],
-            !empty($message['thread_id']) ? (int)$message['thread_id'] : null
-        );
+        $reportBotToken = trim((string)config('telegram.report_bot_token', ''));
+        $adminReportChatIds = array_values(array_filter(array_map('trim', (array)config('telegram.report_admin_chat_ids', [])), fn($v) => preg_match('/^-?\d+$/', (string)$v)));
+        $postToGroup = (bool)(int)config('telegram.post_summary_to_group', 0);
 
-        if (!empty($resp['ok'])) {
+        $reportTg = new \App\Services\TelegramService(!empty($reportBotToken) ? $reportBotToken : null);
+        $groupTg = new \App\Services\TelegramService();
+
+        $recipients = array_map('intval', $adminReportChatIds);
+        $senderUserId = (int)($message['telegram_user_id'] ?? 0);
+        if ((bool)(int)config('telegram.notify_sender_on_deadline', 1) && $senderUserId > 0) {
+            $recipients[] = $senderUserId;
+        }
+        $recipients = array_values(array_unique(array_filter($recipients, fn($id) => $id !== 0)));
+
+        $deliveredCount = 0;
+        $lastError = '';
+        foreach ($recipients as $chatId) {
+            $resp = $reportTg->sendMessage($chatId, $text, null, null, 'HTML');
+            if (!empty($resp['ok'])) {
+                $deliveredCount++;
+            } else {
+                $lastError = $resp['description'] ?? 'Unknown error';
+            }
+        }
+
+        // Only post to the Telegram group when explicitly enabled in Settings
+        $postedToGroup = false;
+        if ($postToGroup) {
+            $respGroup = $groupTg->sendMessage(
+                $message['telegram_chat_id'],
+                $text,
+                (int)$message['telegram_message_id'],
+                !empty($message['thread_id']) ? (int)$message['thread_id'] : null
+            );
+            if (!empty($respGroup['ok'])) {
+                $postedToGroup = true;
+            } else {
+                $lastError = $respGroup['description'] ?? $lastError;
+            }
+        }
+
+        if ($deliveredCount > 0 || $postedToGroup) {
             AuditService::log('telegram_summary_posted', 'tracked_message', (string)$messageId, [
                 'stats' => $stats,
-                'chat_id' => $message['telegram_chat_id']
+                'private_delivered_count' => $deliveredCount,
+                'posted_to_group' => $postedToGroup,
             ]);
-            flash('success', 'Status summary posted directly to Telegram group!');
+            if ($postedToGroup && $deliveredCount > 0) {
+                flash('success', "Status summary delivered privately to {$deliveredCount} admin(s) and posted to group!");
+            } elseif ($deliveredCount > 0) {
+                flash('success', "Status summary delivered privately to {$deliveredCount} admin recipient(s) (not posted to group).");
+            } else {
+                flash('success', 'Status summary posted directly to Telegram group!');
+            }
         } else {
-            flash('danger', 'Failed to post summary to Telegram: ' . ($resp['description'] ?? 'Unknown error'));
+            flash('danger', 'Failed to send summary report. Check Admin Report Bot Token & Recipient IDs in Bot Setup. ' . ($lastError ? "({$lastError})" : ''));
         }
 
         redirect(url('messages/view?id=' . $messageId));
@@ -888,25 +1027,45 @@ class TrackedMessageController
             redirect(url('dashboard'));
         }
 
-        $sql = "SELECT m.full_name, m.telegram_user_id, m.username, gm.source AS member_source,
-                       mr.status, mr.matching_method, mr.response_text, mr.response_date, mr.excluded_reason
-                FROM group_members gm
-                JOIN members m ON gm.member_id = m.id
-                LEFT JOIN message_responses mr ON mr.tracked_message_id = :tmid AND mr.member_telegram_user_id = m.telegram_user_id
-                WHERE gm.group_id = :gid 
-                  AND gm.joined_at <= :mdate1 
-                  AND (gm.left_at IS NULL OR gm.left_at > :mdate2)
-                  AND m.is_bot = 0
-                  AND m.telegram_user_id != :sender_id
-                ORDER BY m.full_name ASC";
+        $targetUserIds = parse_target_user_ids($message['target_member_user_ids'] ?? null);
 
-        $members = Database::fetchAll($sql, [
-            ':tmid' => $messageId,
-            ':gid' => $message['group_id'],
-            ':mdate1' => $message['message_date'],
-            ':mdate2' => $message['message_date'],
-            ':sender_id' => $message['telegram_user_id'],
-        ]);
+        if (!empty($targetUserIds)) {
+            $inPlaceholders = implode(',', array_fill(0, count($targetUserIds), '?'));
+            $sql = "SELECT m.full_name, m.telegram_user_id, m.username, COALESCE(gm.source, 'imported') AS member_source,
+                           mr.status, mr.matching_method, mr.response_text, mr.response_date, mr.excluded_reason
+                    FROM members m
+                    LEFT JOIN group_members gm ON gm.member_id = m.id AND gm.group_id = ?
+                    LEFT JOIN message_responses mr ON mr.tracked_message_id = ? AND mr.member_telegram_user_id = m.telegram_user_id
+                    WHERE m.telegram_user_id IN ({$inPlaceholders})
+                      AND m.is_bot = 0
+                      AND m.telegram_user_id != ?
+                    ORDER BY m.full_name ASC";
+
+            $members = Database::fetchAll(
+                $sql,
+                array_merge([(int)$message['group_id'], $messageId], $targetUserIds, [(int)$message['telegram_user_id']])
+            );
+        } else {
+            $sql = "SELECT m.full_name, m.telegram_user_id, m.username, gm.source AS member_source,
+                           mr.status, mr.matching_method, mr.response_text, mr.response_date, mr.excluded_reason
+                    FROM group_members gm
+                    JOIN members m ON gm.member_id = m.id
+                    LEFT JOIN message_responses mr ON mr.tracked_message_id = :tmid AND mr.member_telegram_user_id = m.telegram_user_id
+                    WHERE gm.group_id = :gid 
+                      AND gm.joined_at <= :mdate1 
+                      AND (gm.left_at IS NULL OR gm.left_at > :mdate2)
+                      AND m.is_bot = 0
+                      AND m.telegram_user_id != :sender_id
+                    ORDER BY m.full_name ASC";
+
+            $members = Database::fetchAll($sql, [
+                ':tmid' => $messageId,
+                ':gid' => $message['group_id'],
+                ':mdate1' => $message['message_date'],
+                ':mdate2' => $message['message_date'],
+                ':sender_id' => $message['telegram_user_id'],
+            ]);
+        }
 
         $filename = 'kaldis_replies_msg_' . $messageId . '_' . date('Ymd_His') . '.csv';
         header('Content-Type: text/csv; charset=utf-8');

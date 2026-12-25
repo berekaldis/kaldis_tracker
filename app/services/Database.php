@@ -250,6 +250,12 @@ class Database
                 $log[] = 'Added summary_sent_at to tracked_messages';
             }
 
+            // Check target_member_user_ids (JSON array of mentioned telegram_user_ids when message targets specific members)
+            if (!isset($tmCols['target_member_user_ids'])) {
+                $pdo->exec(self::prefixQuery("ALTER TABLE tracked_messages ADD COLUMN target_member_user_ids TEXT NULL AFTER reference_code"));
+                $log[] = 'Added target_member_user_ids to tracked_messages';
+            }
+
             // Check edited_at
             if (!isset($tmCols['edited_at'])) {
                 $pdo->exec(self::prefixQuery("ALTER TABLE tracked_messages ADD COLUMN edited_at DATETIME NULL AFTER deadline_at"));
@@ -374,6 +380,9 @@ class Database
                 ('telegram_track_command', '/track', UTC_TIMESTAMP()),
                 ('telegram_default_deadline_hours', '24', UTC_TIMESTAMP()),
                 ('telegram_notify_sender_on_deadline', '1', UTC_TIMESTAMP()),
+                ('telegram_report_bot_token', '', UTC_TIMESTAMP()),
+                ('telegram_report_admin_chat_ids', '', UTC_TIMESTAMP()),
+                ('telegram_post_summary_to_group', '0', UTC_TIMESTAMP()),
                 ('telegram_tracked_message_retention_days', '30', UTC_TIMESTAMP()),
                 ('app_retention_days', '30', UTC_TIMESTAMP())
             "));

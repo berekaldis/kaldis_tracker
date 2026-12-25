@@ -221,27 +221,63 @@ class DashboardController
      */
     public function calculateMessageStats(int $trackedMessageId, int $groupId, string $messageDate): array
     {
-        // 1. Eligible members: on roster active in group at message_date (excluding the message author)
-        $eligibleMembersCount = (int)Database::fetchColumn(
-            "SELECT COUNT(DISTINCT gm.member_id) 
-             FROM group_members gm
-             JOIN members m ON gm.member_id = m.id
-             WHERE gm.group_id = :gid 
-               AND gm.joined_at <= :mdate1 
-               AND (gm.left_at IS NULL OR gm.left_at > :mdate2)
-               AND m.is_bot = 0
-               AND m.telegram_user_id != (SELECT tm.telegram_user_id FROM tracked_messages tm WHERE tm.id = :tmid)",
-            [':gid' => $groupId, ':mdate1' => $messageDate, ':mdate2' => $messageDate, ':tmid' => $trackedMessageId]
+        // Load metadata (deadline & optional targeted/mentioned user IDs)
+        $metaRow = Database::fetch(
+            "SELECT telegram_user_id, deadline_at, target_member_user_ids FROM tracked_messages WHERE id = :id",
+            [':id' => $trackedMessageId]
         );
+        $senderId = (int)($metaRow['telegram_user_id'] ?? 0);
+        $deadlineAt = $metaRow['deadline_at'] ?? null;
+        $targetUserIds = parse_target_user_ids($metaRow['target_member_user_ids'] ?? null);
 
-        // 2. Count responses by status
-        $statusCounts = Database::fetchAll(
-            "SELECT status, COUNT(*) as cnt 
-             FROM message_responses 
-             WHERE tracked_message_id = :tmid 
-             GROUP BY status",
-            [':tmid' => $trackedMessageId]
-        );
+        // 1. Eligible members: either ONLY the mentioned users (when targeted), or the full group roster active at message_date
+        if (!empty($targetUserIds)) {
+            $inPlaceholders = implode(',', array_fill(0, count($targetUserIds), '?'));
+            $eligibleMembersCount = (int)Database::fetchColumn(
+                "SELECT COUNT(DISTINCT m.telegram_user_id)
+                 FROM members m
+                 WHERE m.telegram_user_id IN ({$inPlaceholders})
+                   AND m.is_bot = 0
+                   AND m.telegram_user_id != ?",
+                array_merge($targetUserIds, [$senderId])
+            );
+            // If any mentioned user wasn't in members table yet, ensure denominator reflects targeted count
+            if ($eligibleMembersCount === 0) {
+                $filteredTargets = array_filter($targetUserIds, fn($id) => $id !== $senderId);
+                $eligibleMembersCount = count($filteredTargets);
+            }
+
+            // 2. Count responses by status (strictly from targeted/mentioned users)
+            $statusCounts = Database::fetchAll(
+                "SELECT status, COUNT(*) as cnt 
+                 FROM message_responses 
+                 WHERE tracked_message_id = ?
+                   AND member_telegram_user_id IN ({$inPlaceholders})
+                 GROUP BY status",
+                array_merge([$trackedMessageId], $targetUserIds)
+            );
+        } else {
+            $eligibleMembersCount = (int)Database::fetchColumn(
+                "SELECT COUNT(DISTINCT gm.member_id) 
+                 FROM group_members gm
+                 JOIN members m ON gm.member_id = m.id
+                 WHERE gm.group_id = :gid 
+                   AND gm.joined_at <= :mdate1 
+                   AND (gm.left_at IS NULL OR gm.left_at > :mdate2)
+                   AND m.is_bot = 0
+                   AND m.telegram_user_id != :sender_id",
+                [':gid' => $groupId, ':mdate1' => $messageDate, ':mdate2' => $messageDate, ':sender_id' => $senderId]
+            );
+
+            // 2. Count responses by status
+            $statusCounts = Database::fetchAll(
+                "SELECT status, COUNT(*) as cnt 
+                 FROM message_responses 
+                 WHERE tracked_message_id = :tmid 
+                 GROUP BY status",
+                [':tmid' => $trackedMessageId]
+            );
+        }
 
         $replied = 0;
         $pendingReview = 0;
@@ -271,12 +307,24 @@ class DashboardController
         // Turnaround metrics for replied members
         $responseTimes = [];
         try {
-            $responseTimes = Database::fetchAll(
-                "SELECT TIMESTAMPDIFF(SECOND, :mdate, COALESCE(response_date, created_at)) AS diff_seconds 
-                 FROM message_responses 
-                 WHERE tracked_message_id = :tmid AND status = 'replied' AND (response_date IS NOT NULL OR created_at IS NOT NULL)",
-                [':mdate' => $messageDate, ':tmid' => $trackedMessageId]
-            );
+            if (!empty($targetUserIds)) {
+                $inPlaceholders = implode(',', array_fill(0, count($targetUserIds), '?'));
+                $responseTimes = Database::fetchAll(
+                    "SELECT TIMESTAMPDIFF(SECOND, ?, COALESCE(response_date, created_at)) AS diff_seconds 
+                     FROM message_responses 
+                     WHERE tracked_message_id = ? AND status = 'replied'
+                       AND member_telegram_user_id IN ({$inPlaceholders})
+                       AND (response_date IS NOT NULL OR created_at IS NOT NULL)",
+                    array_merge([$messageDate, $trackedMessageId], $targetUserIds)
+                );
+            } else {
+                $responseTimes = Database::fetchAll(
+                    "SELECT TIMESTAMPDIFF(SECOND, :mdate, COALESCE(response_date, created_at)) AS diff_seconds 
+                     FROM message_responses 
+                     WHERE tracked_message_id = :tmid AND status = 'replied' AND (response_date IS NOT NULL OR created_at IS NOT NULL)",
+                    [':mdate' => $messageDate, ':tmid' => $trackedMessageId]
+                );
+            }
         } catch (\Throwable) {
             try {
                 $responseTimes = Database::fetchAll(
@@ -303,8 +351,6 @@ class DashboardController
         }
 
         // Deadline and Overdue calculation
-        $deadlineRow = Database::fetch("SELECT deadline_at FROM tracked_messages WHERE id = :id", [':id' => $trackedMessageId]);
-        $deadlineAt = $deadlineRow['deadline_at'] ?? null;
         $isOverdue = false;
         $deadlineDiff = null;
 
@@ -333,6 +379,8 @@ class DashboardController
             'deadline_at' => $deadlineAt,
             'is_overdue' => $isOverdue,
             'deadline_diff_seconds' => $deadlineDiff,
+            'is_targeted' => !empty($targetUserIds),
+            'target_count' => count($targetUserIds),
         ];
     }
 

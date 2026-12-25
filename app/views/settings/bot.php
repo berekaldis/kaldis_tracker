@@ -192,16 +192,56 @@
                 <div class="col-md-6">
                     <label class="form-label small fw-semibold">Deadline Summary Report Notification</label>
                     <div class="p-3 bg-light rounded border h-100">
-                        <div class="form-check form-switch mb-1">
+                        <div class="form-check form-switch mb-2">
                             <input class="form-check-input" type="checkbox" id="notifySenderSwitch" name="notify_sender_on_deadline" value="1" <?= $notifySenderOnDeadline ? 'checked' : '' ?>>
                             <label class="form-check-label fw-semibold text-dark" for="notifySenderSwitch">
-                                Send Summary Report to Authorized Sender
+                                Send Summary Report to Authorized Sender (DM)
+                            </label>
+                        </div>
+                        <div class="form-check form-switch">
+                            <input class="form-check-input" type="checkbox" id="postSummaryToGroupSwitch" name="post_summary_to_group" value="1" <?= !empty($postSummaryToGroup) ? 'checked' : '' ?>>
+                            <label class="form-check-label fw-semibold text-dark" for="postSummaryToGroupSwitch">
+                                Also Allow Posting Summary to Group
                             </label>
                         </div>
                         <div class="small text-muted mt-1">
-                            When the time is done, the bot compiles and delivers a full report (reply percentage, who responded, and who hasn't) directly to the sender.
+                            Leave <strong>unchecked</strong> to keep tracked reports private — sent only to Admin Report Bot recipients / sender DM, never posted in the group.
                         </div>
                     </div>
+                </div>
+            </div>
+
+            <hr class="my-4">
+
+            <div class="row g-3">
+                <div class="col-12">
+                    <h6 class="fw-bold text-dark mb-1">
+                        <i class="bi bi-send-lock-fill text-primary me-1"></i> Separate Admin Report Bot (Not Added to Group)
+                    </h6>
+                    <p class="text-muted small mb-0">
+                        Configure a dedicated Telegram bot token and admin Telegram ID(s) to receive tracked summary reports privately — without adding the report bot to any monitored group.
+                    </p>
+                </div>
+
+                <div class="col-md-6">
+                    <label class="form-label small fw-semibold">Admin Report Bot Token <span class="text-muted fw-normal">(Optional)</span></label>
+                    <div class="input-group">
+                        <span class="input-group-text"><i class="bi bi-robot"></i></span>
+                        <input type="password" id="reportBotTokenInput" name="report_bot_token" class="form-control font-monospace" value="<?= e($reportBotToken ?? '') ?>" placeholder="Leave blank to use main bot token">
+                        <button class="btn btn-outline-secondary" type="button" onclick="togglePasswordVisibility('reportBotTokenInput')">
+                            <i class="bi bi-eye"></i>
+                        </button>
+                    </div>
+                    <div class="form-text small">Create a separate bot via <code>@BotFather</code> for private admin reporting. Recipients must click <strong>Start</strong> in that bot once.</div>
+                </div>
+
+                <div class="col-md-6">
+                    <label class="form-label small fw-semibold">Other Admin Telegram ID(s) to Receive Reports</label>
+                    <div class="input-group">
+                        <span class="input-group-text"><i class="bi bi-people"></i></span>
+                        <input type="text" name="report_admin_chat_ids" class="form-control font-monospace" value="<?= e($reportAdminChatIds ?? '') ?>" placeholder="e.g. 814523272, 1626288394">
+                    </div>
+                    <div class="form-text small">Comma-separated numeric Telegram User IDs or private admin chat IDs (get via <code>@userinfobot</code>).</div>
                 </div>
             </div>
         </div>

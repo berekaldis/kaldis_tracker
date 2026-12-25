@@ -30,6 +30,10 @@ class SettingsController
         $trackCommand = config('telegram.track_command', '/track');
         $defaultDeadlineHours = (int)config('telegram.default_deadline_hours', 24);
         $notifySenderOnDeadline = (bool)(int)config('telegram.notify_sender_on_deadline', 1);
+        $reportBotToken = (string)config('telegram.report_bot_token', '');
+        $reportAdminChatIdsRaw = config('telegram.report_admin_chat_ids', []);
+        $reportAdminChatIds = is_array($reportAdminChatIdsRaw) ? implode(', ', $reportAdminChatIdsRaw) : (string)$reportAdminChatIdsRaw;
+        $postSummaryToGroup = (bool)(int)config('telegram.post_summary_to_group', 0);
         $retentionDays = (int)config('telegram.tracked_message_retention_days', 30);
 
         // Test Live Bot & Webhook Status if token is present
@@ -52,6 +56,9 @@ class SettingsController
             'trackCommand' => $trackCommand,
             'defaultDeadlineHours' => $defaultDeadlineHours,
             'notifySenderOnDeadline' => $notifySenderOnDeadline,
+            'reportBotToken' => $reportBotToken,
+            'reportAdminChatIds' => $reportAdminChatIds,
+            'postSummaryToGroup' => $postSummaryToGroup,
             'retentionDays' => $retentionDays,
             'botInfo' => $botInfo,
             'webhookInfo' => $webhookInfo,
@@ -80,6 +87,17 @@ class SettingsController
         $trackCommand = trim($_POST['track_command'] ?? '/track');
         $defaultDeadlineHours = max(0, (int)($_POST['default_deadline_hours'] ?? 24));
         $notifySenderOnDeadline = !empty($_POST['notify_sender_on_deadline']) ? '1' : '0';
+        $reportBotToken = trim($_POST['report_bot_token'] ?? '');
+        $rawAdminChatIds = preg_split('/[\s,]+/', trim($_POST['report_admin_chat_ids'] ?? ''), -1, PREG_SPLIT_NO_EMPTY);
+        $cleanAdminChatIds = [];
+        foreach ($rawAdminChatIds as $cid) {
+            $cid = trim($cid);
+            if (preg_match('/^-?\d+$/', $cid)) {
+                $cleanAdminChatIds[] = $cid;
+            }
+        }
+        $reportAdminChatIds = implode(', ', array_values(array_unique($cleanAdminChatIds)));
+        $postSummaryToGroup = !empty($_POST['post_summary_to_group']) ? '1' : '0';
         $retentionDays = max(0, (int)($_POST['tracked_message_retention_days'] ?? 30));
 
         $settingsToSave = [
@@ -93,6 +111,9 @@ class SettingsController
             'telegram_track_command' => $trackCommand,
             'telegram_default_deadline_hours' => (string)$defaultDeadlineHours,
             'telegram_notify_sender_on_deadline' => $notifySenderOnDeadline,
+            'telegram_report_bot_token' => $reportBotToken,
+            'telegram_report_admin_chat_ids' => $reportAdminChatIds,
+            'telegram_post_summary_to_group' => $postSummaryToGroup,
             'telegram_tracked_message_retention_days' => (string)$retentionDays,
             'app_retention_days' => (string)$retentionDays,
         ];

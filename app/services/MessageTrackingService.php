@@ -225,6 +225,7 @@ class MessageTrackingService
 
         // Case 1: Message contains #track from authorized user or group admin
         if ($hasTrackHashtag) {
+            $targetUserIds = $this->extractMentionedUserIds($message, (int)$group['id'], $userId);
             return $this->registerTrackedMessage(
                 (int)$group['id'],
                 $messageId,
@@ -232,7 +233,9 @@ class MessageTrackingService
                 $threadId,
                 $messageText,
                 $messageDate,
-                'hashtag'
+                'hashtag',
+                null,
+                $targetUserIds
             );
         }
 
@@ -246,6 +249,7 @@ class MessageTrackingService
                 ? gmdate('Y-m-d H:i:s', (int)$repliedMessage['date']) 
                 : utc_now();
             $targetThreadId = isset($repliedMessage['message_thread_id']) ? (int)$repliedMessage['message_thread_id'] : null;
+            $targetUserIds = $this->extractMentionedUserIds($repliedMessage, (int)$group['id'], $targetUserId);
 
             return $this->registerTrackedMessage(
                 (int)$group['id'],
@@ -254,7 +258,9 @@ class MessageTrackingService
                 $targetThreadId,
                 $targetText,
                 $targetDate,
-                'command'
+                'command',
+                null,
+                $targetUserIds
             );
         }
 
@@ -302,6 +308,7 @@ class MessageTrackingService
             }
 
             if ($shouldAutoTrack && !empty(trim($messageText))) {
+                $targetUserIds = $this->extractMentionedUserIds($message, (int)$group['id'], $userId);
                 return $this->registerTrackedMessage(
                     (int)$group['id'],
                     $messageId,
@@ -309,7 +316,9 @@ class MessageTrackingService
                     $threadId,
                     $messageText,
                     $messageDate,
-                    'auto'
+                    'auto',
+                    null,
+                    $targetUserIds
                 );
             }
         }
@@ -536,10 +545,23 @@ class MessageTrackingService
         string $text,
         string $date,
         string $source = 'hashtag',
-        ?string $deadlineAt = null
+        ?string $deadlineAt = null,
+        ?array $targetUserIds = null
     ): array {
         // Extract reference code if present (e.g. #task-123 or #123)
         $referenceCode = $this->extractReferenceCode($text);
+
+        // Normalize target (mentioned) user IDs if provided
+        $cleanTargetIds = [];
+        if (!empty($targetUserIds)) {
+            foreach ($targetUserIds as $tid) {
+                $tidInt = (int)$tid;
+                if ($tidInt > 0 && $tidInt !== $userId) {
+                    $cleanTargetIds[] = $tidInt;
+                }
+            }
+            $cleanTargetIds = array_values(array_unique($cleanTargetIds));
+        }
 
         // If no explicit deadline passed, apply default configured response limitation
         if (empty($deadlineAt)) {
@@ -585,6 +607,9 @@ class MessageTrackingService
             }
             if (isset($fieldMap['deadline_at'])) {
                 $insertData['deadline_at'] = $deadlineAt;
+            }
+            if (isset($fieldMap['target_member_user_ids']) && !empty($cleanTargetIds)) {
+                $insertData['target_member_user_ids'] = json_encode($cleanTargetIds);
             }
             if (isset($fieldMap['tracking_source'])) {
                 $insertData['tracking_source'] = $source;
@@ -1295,12 +1320,91 @@ class MessageTrackingService
     }
 
     /**
-     * Check for expired deadlines and send summary notification directly to Authorized Sender.
+     * Extract mentioned member Telegram User IDs from a message.
+     * Supports Telegram text_mention entities, @username mention entities, and @username regex fallback.
+     * Excludes bots (including the tracker bot itself) and the message sender.
+     */
+    public function extractMentionedUserIds(array $message, int $groupId, int $senderUserId): array
+    {
+        $mentionedIds = [];
+        $mentionedUsernames = [];
+        $botUsername = strtolower(ltrim((string)config('telegram.bot_username', ''), '@'));
+
+        $text = (string)($message['text'] ?? '');
+        $caption = (string)($message['caption'] ?? '');
+        $rawContent = $text !== '' ? $text : $caption;
+        $entities = !empty($message['entities']) ? $message['entities'] : ($message['caption_entities'] ?? []);
+
+        // Convert to UTF-16LE once for accurate Telegram entity offset/length slicing
+        $utf16Content = $rawContent !== '' ? mb_convert_encoding($rawContent, 'UTF-16LE', 'UTF-8') : '';
+
+        if (is_array($entities)) {
+            foreach ($entities as $entity) {
+                $type = $entity['type'] ?? '';
+
+                if ($type === 'text_mention' && !empty($entity['user']) && is_array($entity['user'])) {
+                    $u = $entity['user'];
+                    if (!empty($u['is_bot'])) {
+                        continue;
+                    }
+                    $uid = (int)($u['id'] ?? 0);
+                    if ($uid > 0 && $uid !== $senderUserId) {
+                        $this->ensureMemberRecord($u, $groupId);
+                        $mentionedIds[] = $uid;
+                    }
+                } elseif ($type === 'mention' && $utf16Content !== '') {
+                    $offset = (int)($entity['offset'] ?? 0);
+                    $length = (int)($entity['length'] ?? 0);
+                    if ($length > 1) {
+                        $slice = substr($utf16Content, $offset * 2, $length * 2);
+                        $utf8Slice = mb_convert_encoding($slice, 'UTF-8', 'UTF-16LE');
+                        $uname = ltrim(trim($utf8Slice), '@');
+                        if ($uname !== '' && strtolower($uname) !== $botUsername) {
+                            $mentionedUsernames[] = strtolower($uname);
+                        }
+                    }
+                }
+            }
+        }
+
+        // Regex fallback for @username mentions when entities are missing
+        if ($rawContent !== '' && preg_match_all('/@([a-zA-Z0-9_]{3,32})/', $rawContent, $matches)) {
+            foreach ($matches[1] as $uname) {
+                $lower = strtolower($uname);
+                if ($lower !== $botUsername) {
+                    $mentionedUsernames[] = $lower;
+                }
+            }
+        }
+
+        $mentionedUsernames = array_values(array_unique($mentionedUsernames));
+        if (!empty($mentionedUsernames)) {
+            $placeholders = implode(',', array_fill(0, count($mentionedUsernames), '?'));
+            $foundMembers = Database::fetchAll(
+                "SELECT telegram_user_id FROM members WHERE LOWER(username) IN ({$placeholders}) AND is_bot = 0",
+                $mentionedUsernames
+            );
+            foreach ($foundMembers as $fm) {
+                $uid = (int)$fm['telegram_user_id'];
+                if ($uid > 0 && $uid !== $senderUserId) {
+                    $mentionedIds[] = $uid;
+                }
+            }
+        }
+
+        return array_values(array_unique($mentionedIds));
+    }
+
+    /**
+     * Check for expired deadlines and send summary notification to other admin Telegram bot(s) and/or Authorized Sender.
      */
     public function processExpiredDeadlinesAndSendSummaries(): array
     {
         $notifyEnabled = (bool)(int)config('telegram.notify_sender_on_deadline', 1);
-        if (!$notifyEnabled) {
+        $adminReportChatIds = array_values(array_filter(array_map('trim', (array)config('telegram.report_admin_chat_ids', [])), fn($v) => preg_match('/^-?\d+$/', (string)$v)));
+        $postToGroup = (bool)(int)config('telegram.post_summary_to_group', 0);
+
+        if (!$notifyEnabled && empty($adminReportChatIds) && !$postToGroup) {
             return ['status' => 'notifications_disabled', 'count' => 0];
         }
 
@@ -1327,36 +1431,54 @@ class MessageTrackingService
 
         $processed = [];
         $dashboardCtrl = new \App\Controllers\DashboardController();
-        $tg = new \App\Services\TelegramService();
+        // Use separate Report Bot Token if configured (bot does NOT need to be in the group)
+        $reportBotToken = trim((string)config('telegram.report_bot_token', ''));
+        $reportTg = new \App\Services\TelegramService(!empty($reportBotToken) ? $reportBotToken : null);
+        $groupTg = new \App\Services\TelegramService();
 
         foreach ($expiredMessages as $msg) {
             $msgId = (int)$msg['id'];
             $groupId = (int)$msg['group_id'];
             $senderUserId = (int)($msg['telegram_user_id'] ?? $msg['user_id'] ?? 0);
             $msgDate = $msg['message_date'];
+            $targetUserIds = parse_target_user_ids($msg['target_member_user_ids'] ?? null);
 
-            // 1. Calculate stats for this message
+            // 1. Calculate stats for this message (respects target_member_user_ids if set)
             $stats = $dashboardCtrl->calculateMessageStats($msgId, $groupId, $msgDate);
 
             // 2. Fetch roster breakdown: who replied and who is still pending
-            $roster = Database::fetchAll(
-                "SELECT m.id, m.telegram_user_id, m.full_name, m.username, mr.status, mr.response_date
-                 FROM group_members gm
-                 JOIN members m ON gm.member_id = m.id
-                 LEFT JOIN message_responses mr ON mr.tracked_message_id = :tmid AND mr.member_telegram_user_id = m.telegram_user_id
-                 WHERE gm.group_id = :gid 
-                   AND gm.joined_at <= :mdate 
-                   AND (gm.left_at IS NULL OR gm.left_at > :mdate2)
-                   AND m.is_bot = 0 
-                   AND m.telegram_user_id != :sender_id",
-                [
-                    ':tmid' => $msgId,
-                    ':gid' => $groupId,
-                    ':mdate' => $msgDate,
-                    ':mdate2' => $msgDate,
-                    ':sender_id' => $senderUserId
-                ]
-            );
+            if (!empty($targetUserIds)) {
+                $inPlaceholders = implode(',', array_fill(0, count($targetUserIds), '?'));
+                $rosterParams = array_merge([$msgId], $targetUserIds, [$senderUserId]);
+                $roster = Database::fetchAll(
+                    "SELECT m.id, m.telegram_user_id, m.full_name, m.username, mr.status, mr.response_date
+                     FROM members m
+                     LEFT JOIN message_responses mr ON mr.tracked_message_id = ? AND mr.member_telegram_user_id = m.telegram_user_id
+                     WHERE m.telegram_user_id IN ({$inPlaceholders})
+                       AND m.is_bot = 0
+                       AND m.telegram_user_id != ?",
+                    $rosterParams
+                );
+            } else {
+                $roster = Database::fetchAll(
+                    "SELECT m.id, m.telegram_user_id, m.full_name, m.username, mr.status, mr.response_date
+                     FROM group_members gm
+                     JOIN members m ON gm.member_id = m.id
+                     LEFT JOIN message_responses mr ON mr.tracked_message_id = :tmid AND mr.member_telegram_user_id = m.telegram_user_id
+                     WHERE gm.group_id = :gid 
+                       AND gm.joined_at <= :mdate 
+                       AND (gm.left_at IS NULL OR gm.left_at > :mdate2)
+                       AND m.is_bot = 0 
+                       AND m.telegram_user_id != :sender_id",
+                    [
+                        ':tmid' => $msgId,
+                        ':gid' => $groupId,
+                        ':mdate' => $msgDate,
+                        ':mdate2' => $msgDate,
+                        ':sender_id' => $senderUserId
+                    ]
+                );
+            }
 
             $repliedList = [];
             $pendingList = [];
@@ -1391,6 +1513,10 @@ class MessageTrackingService
             $report = "☕ <b>Kaldi's Coffee &bull; Deadline Summary Report</b>\n\n";
             $report .= "📋 <b>Tracked Message:</b> <i>\"" . e($excerpt) . "\"</i>\n";
             $report .= "👥 <b>Group:</b> " . e($msg['group_title']) . "\n";
+            $report .= "👤 <b>Sender:</b> " . e($senderName) . "\n";
+            if (!empty($targetUserIds)) {
+                $report .= "🎯 <b>Targeted:</b> Waiting only for " . count($targetUserIds) . " mentioned user(s)\n";
+            }
             $report .= "⏰ <b>Time Limitation:</b> Ended at " . e($deadlineDisplay) . "\n\n";
 
             $rate = number_format($stats['percentage'], 1);
@@ -1429,48 +1555,52 @@ class MessageTrackingService
 
             $report .= "\n🔗 <a href=\"" . e($portalUrl) . "\">Open Detailed Audit on Dashboard</a>";
 
-            // 4. Send report to Authorized Sender
-            $sentSuccessfully = false;
-            $deliveryMethod = 'direct_dm';
+            // 4. Deliver privately via Admin Report Bot to all configured Admin Chat IDs + Authorized Sender
+            $recipients = [];
+            foreach ($adminReportChatIds as $adminChatId) {
+                $recipients[] = (int)$adminChatId;
+            }
+            if ($notifyEnabled && $senderUserId > 0) {
+                $recipients[] = $senderUserId;
+            }
+            $recipients = array_values(array_unique(array_filter($recipients, fn($id) => $id !== 0)));
 
-            if ($senderUserId > 0) {
-                // Try sending directly in private chat to the sender
-                $sendResp = $tg->sendMessage($senderUserId, $report, null, null, 'HTML');
+            $sentSuccessfully = false;
+            $deliveredTo = [];
+            $failedRecipients = [];
+            $deliveryMethod = !empty($reportBotToken) ? 'admin_report_bot_dm' : 'private_dm';
+
+            foreach ($recipients as $chatId) {
+                $sendResp = $reportTg->sendMessage($chatId, $report, null, null, 'HTML');
                 if (!empty($sendResp['ok'])) {
                     $sentSuccessfully = true;
-                    $deliveryMethod = 'private_chat';
+                    $deliveredTo[] = $chatId;
                 } else {
-                    // Private chat failed (user has not started a chat with the bot or blocked).
-                    // Fall back to sending in the group where the message was posted!
-                    $mention = !empty($senderMember['username']) ? '@' . $senderMember['username'] : $senderName;
-                    $groupReport = "🔔 <b>Summary Report for {$mention} (Time Limitation Expired):</b>\n\n" . $report;
-                    $sendRespGroup = $tg->sendMessage(
-                        (int)$msg['telegram_chat_id'],
-                        $groupReport,
-                        (int)$msg['telegram_message_id'],
-                        !empty($msg['thread_id']) ? (int)$msg['thread_id'] : null,
-                        'HTML'
-                    );
-                    if (!empty($sendRespGroup['ok'])) {
-                        $sentSuccessfully = true;
-                        $deliveryMethod = 'group_fallback';
-                    }
+                    $failedRecipients[] = [
+                        'chat_id' => $chatId,
+                        'error' => $sendResp['description'] ?? 'Failed'
+                    ];
                 }
-            } else {
-                $sendRespGroup = $tg->sendMessage(
+            }
+
+            // 5. Only post to the Telegram group if explicitly enabled in Settings
+            if ($postToGroup && !$sentSuccessfully) {
+                $mention = !empty($senderMember['username']) ? '@' . $senderMember['username'] : $senderName;
+                $groupReport = "🔔 <b>Summary Report for {$mention} (Time Limitation Expired):</b>\n\n" . $report;
+                $sendRespGroup = $groupTg->sendMessage(
                     (int)$msg['telegram_chat_id'],
-                    $report,
+                    $groupReport,
                     (int)$msg['telegram_message_id'],
                     !empty($msg['thread_id']) ? (int)$msg['thread_id'] : null,
                     'HTML'
                 );
                 if (!empty($sendRespGroup['ok'])) {
                     $sentSuccessfully = true;
-                    $deliveryMethod = 'group_channel';
+                    $deliveryMethod = 'group_fallback';
                 }
             }
 
-            // 5. Mark as sent so it is never re-sent
+            // 6. Mark as sent so it is never re-sent
             Database::execute(
                 "UPDATE tracked_messages SET summary_sent_at = :now WHERE id = :id",
                 [':now' => utc_now(), ':id' => $msgId]
@@ -1479,6 +1609,10 @@ class MessageTrackingService
             AuditService::log('deadline_summary_sent', 'tracked_message', (string)$msgId, [
                 'sender_user_id' => $senderUserId,
                 'delivery_method' => $deliveryMethod,
+                'delivered_to' => $deliveredTo,
+                'failed_recipients' => $failedRecipients,
+                'post_to_group' => $postToGroup,
+                'targeted_count' => count($targetUserIds),
                 'stats' => $stats,
                 'success' => $sentSuccessfully,
             ]);
@@ -1487,6 +1621,7 @@ class MessageTrackingService
                 'message_id' => $msgId,
                 'sender_user_id' => $senderUserId,
                 'delivery_method' => $deliveryMethod,
+                'delivered_to' => $deliveredTo,
                 'success' => $sentSuccessfully,
             ];
         }

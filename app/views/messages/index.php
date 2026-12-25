@@ -216,6 +216,11 @@ $userDept = AuthService::userDepartment();
                                 </div>
                             </td>
                             <td>
+                                <?php if (!empty($stats['is_targeted'])): ?>
+                                    <span class="badge bg-info-subtle text-info-emphasis border border-info-subtle me-1" title="Waiting only for mentioned user(s)">
+                                        <i class="bi bi-at"></i> <?= (int)$stats['target_count'] ?> mentioned
+                                    </span>
+                                <?php endif; ?>
                                 <?php if (!empty($msg['reference_code'])): ?>
                                     <span class="badge bg-primary-subtle text-primary border border-primary-subtle me-1">
                                         <?= e($msg['reference_code']) ?>

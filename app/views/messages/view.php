@@ -150,6 +150,11 @@ $unrepliedString = implode(' ', $unrepliedMentions);
                     Ref: <?= e($message['reference_code']) ?>
                 </span>
             <?php endif; ?>
+            <?php if (!empty($stats['is_targeted'])): ?>
+                <span class="badge bg-info-subtle text-info-emphasis border border-info-subtle" title="Only waiting for replies from mentioned user(s)">
+                    <i class="bi bi-at me-1"></i> Targeted: <?= (int)$stats['target_count'] ?> mentioned
+                </span>
+            <?php endif; ?>
             <?php if (!empty($stats['deadline_at'])): ?>
                 <span class="badge <?= $stats['is_overdue'] ? 'bg-danger-subtle text-danger border-danger-subtle' : 'bg-secondary-subtle text-secondary border' ?> border">
                     <i class="bi bi-alarm me-1"></i> SLA: <?= format_tz($stats['deadline_at'], 'M d, H:i') ?>
@@ -534,7 +539,12 @@ $unrepliedString = implode(' ', $unrepliedMentions);
             </div>
             <div class="modal-body">
                 <p class="small text-muted mb-3">
-                    Broadcast the live acknowledgment breakdown directly into <strong><?= e($message['group_title']) ?></strong> so the entire team can see response compliance.
+                    Send the live acknowledgment breakdown privately to your configured <strong>Admin Report Bot</strong> recipients and/or the Authorized Sender.
+                    <?php if (!empty(config('telegram.post_summary_to_group', 0))): ?>
+                        (Also enabled to post to <strong><?= e($message['group_title']) ?></strong>.)
+                    <?php else: ?>
+                        (Group posting is <strong>disabled</strong> — report stays private.)
+                    <?php endif; ?>
                 </p>
                 <div class="p-3 bg-light rounded border font-monospace small mb-3">
                     <div class="fw-bold mb-1">📊 Kaldi's Coffee • Reply Status Report</div>
