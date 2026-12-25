@@ -198,14 +198,26 @@
                                 Send Summary Report to Authorized Sender (DM)
                             </label>
                         </div>
-                        <div class="form-check form-switch">
+                        <div class="form-check form-switch mb-2">
                             <input class="form-check-input" type="checkbox" id="postSummaryToGroupSwitch" name="post_summary_to_group" value="1" <?= !empty($postSummaryToGroup) ? 'checked' : '' ?>>
                             <label class="form-check-label fw-semibold text-dark" for="postSummaryToGroupSwitch">
                                 Also Allow Posting Summary to Group
                             </label>
                         </div>
+                        <div class="form-check form-switch mb-2">
+                            <input class="form-check-input" type="checkbox" id="autoCompleteSwitch" name="auto_summary_on_complete" value="1" <?= !isset($autoSummaryOnComplete) || !empty($autoSummaryOnComplete) ? 'checked' : '' ?>>
+                            <label class="form-check-label fw-semibold text-dark" for="autoCompleteSwitch">
+                                Auto-Send Summary When 100% Reply
+                            </label>
+                        </div>
+                        <div class="form-check form-switch">
+                            <input class="form-check-input" type="checkbox" id="autoRemindSwitch" name="auto_remind_pending" value="1" <?= !empty($autoRemindPending) ? 'checked' : '' ?>>
+                            <label class="form-check-label fw-semibold text-dark" for="autoRemindSwitch">
+                                Auto-Remind Pending Members (Half-Time)
+                            </label>
+                        </div>
                         <div class="small text-muted mt-1">
-                            Leave <strong>unchecked</strong> to keep tracked reports private — sent only to Admin Report Bot recipients / sender DM, never posted in the group.
+                            Leave group posting <strong>unchecked</strong> to keep reports private (Admin Report Bot / sender DM only).
                         </div>
                     </div>
                 </div>

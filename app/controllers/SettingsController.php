@@ -34,6 +34,8 @@ class SettingsController
         $reportAdminChatIdsRaw = config('telegram.report_admin_chat_ids', []);
         $reportAdminChatIds = is_array($reportAdminChatIdsRaw) ? implode(', ', $reportAdminChatIdsRaw) : (string)$reportAdminChatIdsRaw;
         $postSummaryToGroup = (bool)(int)config('telegram.post_summary_to_group', 0);
+        $autoSummaryOnComplete = (bool)(int)config('telegram.auto_summary_on_complete', 1);
+        $autoRemindPending = (bool)(int)config('telegram.auto_remind_pending', 0);
         $retentionDays = (int)config('telegram.tracked_message_retention_days', 30);
 
         // Test Live Bot & Webhook Status if token is present
@@ -59,6 +61,8 @@ class SettingsController
             'reportBotToken' => $reportBotToken,
             'reportAdminChatIds' => $reportAdminChatIds,
             'postSummaryToGroup' => $postSummaryToGroup,
+            'autoSummaryOnComplete' => $autoSummaryOnComplete,
+            'autoRemindPending' => $autoRemindPending,
             'retentionDays' => $retentionDays,
             'botInfo' => $botInfo,
             'webhookInfo' => $webhookInfo,
@@ -98,6 +102,8 @@ class SettingsController
         }
         $reportAdminChatIds = implode(', ', array_values(array_unique($cleanAdminChatIds)));
         $postSummaryToGroup = !empty($_POST['post_summary_to_group']) ? '1' : '0';
+        $autoSummaryOnComplete = !empty($_POST['auto_summary_on_complete']) ? '1' : '0';
+        $autoRemindPending = !empty($_POST['auto_remind_pending']) ? '1' : '0';
         $retentionDays = max(0, (int)($_POST['tracked_message_retention_days'] ?? 30));
 
         $settingsToSave = [
@@ -114,6 +120,8 @@ class SettingsController
             'telegram_report_bot_token' => $reportBotToken,
             'telegram_report_admin_chat_ids' => $reportAdminChatIds,
             'telegram_post_summary_to_group' => $postSummaryToGroup,
+            'telegram_auto_summary_on_complete' => $autoSummaryOnComplete,
+            'telegram_auto_remind_pending' => $autoRemindPending,
             'telegram_tracked_message_retention_days' => (string)$retentionDays,
             'app_retention_days' => (string)$retentionDays,
         ];

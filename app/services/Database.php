@@ -256,6 +256,12 @@ class Database
                 $log[] = 'Added target_member_user_ids to tracked_messages';
             }
 
+            // Check reminder_sent_at (prevents sending duplicate automated half-time reminders)
+            if (!isset($tmCols['reminder_sent_at'])) {
+                $pdo->exec(self::prefixQuery("ALTER TABLE tracked_messages ADD COLUMN reminder_sent_at DATETIME NULL AFTER summary_sent_at"));
+                $log[] = 'Added reminder_sent_at to tracked_messages';
+            }
+
             // Check edited_at
             if (!isset($tmCols['edited_at'])) {
                 $pdo->exec(self::prefixQuery("ALTER TABLE tracked_messages ADD COLUMN edited_at DATETIME NULL AFTER deadline_at"));
@@ -383,6 +389,8 @@ class Database
                 ('telegram_report_bot_token', '', UTC_TIMESTAMP()),
                 ('telegram_report_admin_chat_ids', '', UTC_TIMESTAMP()),
                 ('telegram_post_summary_to_group', '0', UTC_TIMESTAMP()),
+                ('telegram_auto_summary_on_complete', '1', UTC_TIMESTAMP()),
+                ('telegram_auto_remind_pending', '0', UTC_TIMESTAMP()),
                 ('telegram_tracked_message_retention_days', '30', UTC_TIMESTAMP()),
                 ('app_retention_days', '30', UTC_TIMESTAMP())
             "));

@@ -65,7 +65,13 @@ if (!function_exists('config')) {
                     if ($key === 'telegram.report_admin_chat_ids' && is_string($dbVal)) {
                         return array_values(array_filter(array_map('trim', explode(',', $dbVal))));
                     }
-                    if ($key === 'telegram.track_all_messages' || $key === 'telegram.post_summary_to_group' || $key === 'telegram.notify_sender_on_deadline') {
+                    if (in_array($key, [
+                        'telegram.track_all_messages',
+                        'telegram.post_summary_to_group',
+                        'telegram.notify_sender_on_deadline',
+                        'telegram.auto_summary_on_complete',
+                        'telegram.auto_remind_pending',
+                    ], true)) {
                         return (bool)(int)$dbVal;
                     }
                     if ($key === 'app.retention_days') {

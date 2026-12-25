@@ -24,13 +24,16 @@ try {
     echo "Schema integrity error: " . $e->getMessage() . "\n";
 }
 
-// 2. Process expired message deadlines and dispatch summary notifications to Authorized Senders
+// 2. Process expired message deadlines and dispatch summary notifications
 try {
     $service = new \App\Services\MessageTrackingService();
     $summaryResult = $service->processExpiredDeadlinesAndSendSummaries();
     echo "Deadline summaries: " . json_encode($summaryResult) . "\n";
+
+    $reminderResult = $service->processAutoReminders();
+    echo "Auto reminders: " . json_encode($reminderResult) . "\n";
 } catch (\Throwable $e) {
-    echo "Summary dispatch error: " . $e->getMessage() . "\n";
+    echo "Summary/reminder dispatch error: " . $e->getMessage() . "\n";
 }
 
 // 3. Purge old tracked messages according to data retention policy (Week, 15 days, 30 days, etc.)

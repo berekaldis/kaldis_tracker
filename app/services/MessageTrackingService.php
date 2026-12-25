@@ -56,11 +56,18 @@ class MessageTrackingService
                 );
             } catch (\Throwable) {}
 
-            // Check for expired deadlines and deliver single-message summary reports to authorized senders
+            // Check for expired deadlines and deliver single-message summary reports
             try {
                 $this->processExpiredDeadlinesAndSendSummaries();
             } catch (\Throwable $e) {
                 error_log("Expired deadline summary processing error: " . $e->getMessage());
+            }
+
+            // Check for half-time automated reminders to pending members
+            try {
+                $this->processAutoReminders();
+            } catch (\Throwable $e) {
+                error_log("Auto reminder processing error: " . $e->getMessage());
             }
 
             // Periodic auto-delete retention purge
@@ -741,6 +748,11 @@ class MessageTrackingService
         $threadId = isset($message['message_thread_id']) ? (int)$message['message_thread_id'] : null;
         $isTopicMessage = !empty($message['is_topic_message']);
 
+        // Never track replies sent by an Authorized Sender in this group
+        if ($this->isAuthorizedSenderForGroup((int)$group['id'], $userId)) {
+            return;
+        }
+
         // Check 1: Direct Reply
         if ($replyTo !== null) {
             $replyToMessageId = (int)$replyTo['message_id'];
@@ -937,6 +949,15 @@ class MessageTrackingService
             }
 
             Database::execute("INSERT INTO message_responses ({$colSql}) VALUES ({$valSql})", $params);
+        }
+
+        // Auto-complete check: if 100% of eligible / mentioned users have replied, send summary right away
+        if ($status === 'replied') {
+            try {
+                $this->maybeSendCompletedSummary($trackedMessageId);
+            } catch (\Throwable $e) {
+                error_log("Auto-complete summary check error: " . $e->getMessage());
+            }
         }
     }
 
@@ -1240,11 +1261,14 @@ class MessageTrackingService
             return ['status' => 'ignored', 'reason' => 'message_not_tracked'];
         }
 
-        // Author reacting to own message does not count as response
+        // Author or Authorized Sender reacting does not count as a tracked member response
         $userId = (int)$user['id'];
         $authorUserId = (int)($tracked['telegram_user_id'] ?? $tracked['user_id'] ?? 0);
         if ($authorUserId === $userId) {
             return ['status' => 'ignored', 'reason' => 'author_reaction'];
+        }
+        if ($this->isAuthorizedSenderForGroup((int)$group['id'], $userId)) {
+            return ['status' => 'ignored', 'reason' => 'authorized_sender_reaction'];
         }
 
         $member = $this->ensureMemberRecord($user, (int)$group['id'], $date);
@@ -1393,6 +1417,299 @@ class MessageTrackingService
         }
 
         return array_values(array_unique($mentionedIds));
+    }
+
+    /**
+     * Check if a single tracked message has reached 100% completion and send its summary immediately.
+     */
+    private function maybeSendCompletedSummary(int $trackedMessageId): void
+    {
+        if (!(bool)(int)config('telegram.auto_summary_on_complete', 1)) {
+            return;
+        }
+
+        $msg = Database::fetch(
+            "SELECT * FROM tracked_messages WHERE id = :id AND is_active = 1",
+            [':id' => $trackedMessageId]
+        );
+        if (!$msg || !empty($msg['summary_sent_at'])) {
+            return;
+        }
+
+        $dashboardCtrl = new \App\Controllers\DashboardController();
+        $stats = $dashboardCtrl->calculateMessageStats($trackedMessageId, (int)$msg['group_id'], $msg['message_date']);
+
+        if ($stats['eligible'] > 0 && $stats['not_replied'] === 0 && $stats['replied'] >= $stats['eligible']) {
+            // Mark deadline_at as reached? No, keep original deadline_at and send immediately via a targeted dispatch
+            $this->dispatchSummaryForMessage($msg, 'completed_100');
+        }
+    }
+
+    /**
+     * Automated half-time gentle reminder in group for pending members (runs once per tracked message).
+     */
+    public function processAutoReminders(): array
+    {
+        if (!(bool)(int)config('telegram.auto_remind_pending', 0)) {
+            return ['status' => 'disabled', 'sent' => 0];
+        }
+
+        Database::ensureSchemaIntegrity();
+
+        $now = utc_now();
+        $candidates = Database::fetchAll(
+            "SELECT tm.*, tg.title AS group_title, tg.telegram_chat_id
+             FROM tracked_messages tm
+             JOIN telegram_groups tg ON tm.group_id = tg.id
+             WHERE tm.is_active = 1
+               AND tm.deadline_at IS NOT NULL
+               AND tm.deadline_at > :now
+               AND (tm.summary_sent_at IS NULL OR tm.summary_sent_at = '0000-00-00 00:00:00')
+               AND (tm.reminder_sent_at IS NULL OR tm.reminder_sent_at = '0000-00-00 00:00:00')
+             ORDER BY tm.deadline_at ASC
+             LIMIT 10",
+            [':now' => $now]
+        );
+
+        if (empty($candidates)) {
+            return ['status' => 'none_due', 'sent' => 0];
+        }
+
+        $tg = new \App\Services\TelegramService();
+        $sent = 0;
+
+        foreach ($candidates as $msg) {
+            $startTs = strtotime($msg['message_date'] . ' UTC');
+            $endTs = strtotime($msg['deadline_at'] . ' UTC');
+            if ($startTs <= 0 || $endTs <= $startTs) {
+                continue;
+            }
+            $halfwayTs = $startTs + (int)(($endTs - $startTs) / 2);
+            if (time() < $halfwayTs) {
+                continue;
+            }
+
+            $msgId = (int)$msg['id'];
+            $groupId = (int)$msg['group_id'];
+            $senderId = (int)($msg['telegram_user_id'] ?? $msg['user_id'] ?? 0);
+            $targetUserIds = parse_target_user_ids($msg['target_member_user_ids'] ?? null);
+
+            if (!empty($targetUserIds)) {
+                $inPlaceholders = implode(',', array_fill(0, count($targetUserIds), '?'));
+                $pending = Database::fetchAll(
+                    "SELECT m.full_name, m.username, m.telegram_user_id
+                     FROM members m
+                     LEFT JOIN message_responses mr ON mr.tracked_message_id = ? AND mr.member_telegram_user_id = m.telegram_user_id
+                     WHERE m.telegram_user_id IN ({$inPlaceholders})
+                       AND m.is_bot = 0
+                       AND m.telegram_user_id != ?
+                       AND (mr.status IS NULL OR mr.status = 'unknown')",
+                    array_merge([$msgId], $targetUserIds, [$senderId])
+                );
+            } else {
+                $pending = Database::fetchAll(
+                    "SELECT m.full_name, m.username, m.telegram_user_id
+                     FROM group_members gm
+                     JOIN members m ON gm.member_id = m.id
+                     LEFT JOIN message_responses mr ON mr.tracked_message_id = :tmid AND mr.member_telegram_user_id = m.telegram_user_id
+                     WHERE gm.group_id = :gid
+                       AND gm.joined_at <= :mdate1
+                       AND (gm.left_at IS NULL OR gm.left_at > :mdate2)
+                       AND m.is_bot = 0
+                       AND m.telegram_user_id != :sender_id
+                       AND (mr.status IS NULL OR mr.status = 'unknown')",
+                    [
+                        ':tmid' => $msgId,
+                        ':gid' => $groupId,
+                        ':mdate1' => $msg['message_date'],
+                        ':mdate2' => $msg['message_date'],
+                        ':sender_id' => $senderId,
+                    ]
+                );
+            }
+
+            if (empty($pending)) {
+                Database::execute("UPDATE tracked_messages SET reminder_sent_at = :now WHERE id = :id", [':now' => utc_now(), ':id' => $msgId]);
+                continue;
+            }
+
+            $mentions = [];
+            foreach (array_slice($pending, 0, 20) as $pm) {
+                $mentions[] = !empty($pm['username']) ? '@' . $pm['username'] : $pm['full_name'];
+            }
+            $deadlineDisplay = format_tz($msg['deadline_at']);
+
+            $text = "⏰ <b>Friendly Reminder: Reply Needed</b>\n\n";
+            $text .= "Pending: " . e(implode(' ', $mentions)) . "\n";
+            $text .= "Deadline: <b>" . e($deadlineDisplay) . "</b>\n\n";
+            $text .= "<i>Please reply directly to the message above.</i>";
+
+            $resp = $tg->sendMessage(
+                (int)$msg['telegram_chat_id'],
+                $text,
+                (int)$msg['telegram_message_id'],
+                !empty($msg['thread_id']) ? (int)$msg['thread_id'] : null,
+                'HTML'
+            );
+
+            Database::execute("UPDATE tracked_messages SET reminder_sent_at = :now WHERE id = :id", [':now' => utc_now(), ':id' => $msgId]);
+
+            if (!empty($resp['ok'])) {
+                $sent++;
+                AuditService::log('auto_reminder_sent', 'tracked_message', (string)$msgId, [
+                    'pending_count' => count($pending),
+                ]);
+            }
+        }
+
+        return ['status' => 'processed', 'sent' => $sent];
+    }
+
+    /**
+     * Dispatch a formatted summary report for a single tracked message.
+     */
+    private function dispatchSummaryForMessage(array $msg, string $reason = 'deadline_expired'): array
+    {
+        $notifyEnabled = (bool)(int)config('telegram.notify_sender_on_deadline', 1);
+        $adminReportChatIds = array_values(array_filter(array_map('trim', (array)config('telegram.report_admin_chat_ids', [])), fn($v) => preg_match('/^-?\d+$/', (string)$v)));
+        $postToGroup = (bool)(int)config('telegram.post_summary_to_group', 0);
+
+        if (!$notifyEnabled && empty($adminReportChatIds) && !$postToGroup) {
+            return ['status' => 'disabled'];
+        }
+
+        if (empty($msg['group_title']) || empty($msg['telegram_chat_id'])) {
+            $grp = Database::fetch("SELECT title, telegram_chat_id FROM telegram_groups WHERE id = :id", [':id' => $msg['group_id']]);
+            if ($grp) {
+                $msg['group_title'] = $grp['title'];
+                $msg['telegram_chat_id'] = $grp['telegram_chat_id'];
+            }
+        }
+
+        $msgId = (int)$msg['id'];
+        $groupId = (int)$msg['group_id'];
+        $senderUserId = (int)($msg['telegram_user_id'] ?? $msg['user_id'] ?? 0);
+        $msgDate = $msg['message_date'];
+        $targetUserIds = parse_target_user_ids($msg['target_member_user_ids'] ?? null);
+
+        $dashboardCtrl = new \App\Controllers\DashboardController();
+        $stats = $dashboardCtrl->calculateMessageStats($msgId, $groupId, $msgDate);
+
+        if (!empty($targetUserIds)) {
+            $inPlaceholders = implode(',', array_fill(0, count($targetUserIds), '?'));
+            $roster = Database::fetchAll(
+                "SELECT m.id, m.telegram_user_id, m.full_name, m.username, mr.status, mr.response_date
+                 FROM members m
+                 LEFT JOIN message_responses mr ON mr.tracked_message_id = ? AND mr.member_telegram_user_id = m.telegram_user_id
+                 WHERE m.telegram_user_id IN ({$inPlaceholders})
+                   AND m.is_bot = 0
+                   AND m.telegram_user_id != ?",
+                array_merge([$msgId], $targetUserIds, [$senderUserId])
+            );
+        } else {
+            $roster = Database::fetchAll(
+                "SELECT m.id, m.telegram_user_id, m.full_name, m.username, mr.status, mr.response_date
+                 FROM group_members gm
+                 JOIN members m ON gm.member_id = m.id
+                 LEFT JOIN message_responses mr ON mr.tracked_message_id = :tmid AND mr.member_telegram_user_id = m.telegram_user_id
+                 WHERE gm.group_id = :gid
+                   AND gm.joined_at <= :mdate
+                   AND (gm.left_at IS NULL OR gm.left_at > :mdate2)
+                   AND m.is_bot = 0
+                   AND m.telegram_user_id != :sender_id",
+                [':tmid' => $msgId, ':gid' => $groupId, ':mdate' => $msgDate, ':mdate2' => $msgDate, ':sender_id' => $senderUserId]
+            );
+        }
+
+        $repliedList = [];
+        $pendingList = [];
+        foreach ($roster as $mem) {
+            $displayName = trim($mem['full_name']) . (!empty($mem['username']) ? ' (@' . $mem['username'] . ')' : '');
+            if (($mem['status'] ?? '') === 'replied') {
+                $turnaround = '';
+                if (!empty($mem['response_date'])) {
+                    $diff = max(0, strtotime($mem['response_date']) - strtotime($msgDate));
+                    $turnaround = ' (' . format_duration($diff) . ')';
+                }
+                $repliedList[] = $displayName . $turnaround;
+            } else {
+                $pendingList[] = $displayName;
+            }
+        }
+
+        $senderMember = Database::fetch("SELECT full_name, username FROM members WHERE telegram_user_id = :uid", [':uid' => $senderUserId]);
+        $senderName = !empty($senderMember['full_name']) ? $senderMember['full_name'] : 'Authorized Sender';
+        $excerpt = mb_strimwidth($msg['message_text'], 0, 100, '...');
+        $portalUrl = rtrim(config('app.url', ''), '/') . '/messages/view?id=' . $msgId;
+        $heading = ($reason === 'completed_100') ? "✅ All Members Replied (100% Complete)" : "Deadline Summary Report";
+
+        $report = "☕ <b>Kaldi's Coffee &bull; {$heading}</b>\n\n";
+        $report .= "📋 <b>Tracked Message:</b> <i>\"" . e($excerpt) . "\"</i>\n";
+        $report .= "👥 <b>Group:</b> " . e($msg['group_title'] ?? 'Group') . "\n";
+        $report .= "👤 <b>Sender:</b> " . e($senderName) . "\n";
+        if (!empty($targetUserIds)) {
+            $report .= "🎯 <b>Targeted:</b> " . count($targetUserIds) . " mentioned user(s)\n";
+        }
+        $rate = number_format($stats['percentage'], 1);
+        $report .= "📊 <b>Final Response Rate:</b> <b>{$rate}%</b> ({$stats['replied']}/{$stats['eligible']} Replied)\n\n";
+
+        if (!empty($repliedList)) {
+            $report .= "✅ <b>Replied (" . count($repliedList) . "):</b>\n";
+            foreach (array_slice($repliedList, 0, 15) as $rName) {
+                $report .= "• " . e($rName) . "\n";
+            }
+            $report .= "\n";
+        }
+        if (!empty($pendingList)) {
+            $report .= "⚠️ <b>Not Replied (" . count($pendingList) . "):</b>\n";
+            foreach (array_slice($pendingList, 0, 20) as $pName) {
+                $report .= "• " . e($pName) . "\n";
+            }
+            $report .= "\n";
+        }
+        if (!empty($stats['avg_turnaround_formatted']) && $stats['avg_turnaround_formatted'] !== '—') {
+            $report .= "⏱️ <b>Avg Turnaround:</b> {$stats['avg_turnaround_formatted']}\n";
+        }
+        $report .= "\n🔗 <a href=\"" . e($portalUrl) . "\">Open on Dashboard</a>";
+
+        $reportBotToken = trim((string)config('telegram.report_bot_token', ''));
+        $reportTg = new \App\Services\TelegramService(!empty($reportBotToken) ? $reportBotToken : null);
+        $recipients = array_map('intval', $adminReportChatIds);
+        if ($notifyEnabled && $senderUserId > 0) {
+            $recipients[] = $senderUserId;
+        }
+        $recipients = array_values(array_unique(array_filter($recipients, fn($id) => $id !== 0)));
+
+        $deliveredTo = [];
+        foreach ($recipients as $chatId) {
+            $resp = $reportTg->sendMessage($chatId, $report, null, null, 'HTML');
+            if (!empty($resp['ok'])) {
+                $deliveredTo[] = $chatId;
+            }
+        }
+
+        if ($postToGroup && empty($deliveredTo) && !empty($msg['telegram_chat_id'])) {
+            $groupTg = new \App\Services\TelegramService();
+            $respGroup = $groupTg->sendMessage(
+                (int)$msg['telegram_chat_id'],
+                $report,
+                (int)$msg['telegram_message_id'],
+                !empty($msg['thread_id']) ? (int)$msg['thread_id'] : null,
+                'HTML'
+            );
+            if (!empty($respGroup['ok'])) {
+                $deliveredTo[] = (int)$msg['telegram_chat_id'];
+            }
+        }
+
+        Database::execute("UPDATE tracked_messages SET summary_sent_at = :now WHERE id = :id", [':now' => utc_now(), ':id' => $msgId]);
+        AuditService::log($reason === 'completed_100' ? 'auto_complete_summary_sent' : 'deadline_summary_sent', 'tracked_message', (string)$msgId, [
+            'reason' => $reason,
+            'delivered_to' => $deliveredTo,
+            'stats' => $stats,
+        ]);
+
+        return ['message_id' => $msgId, 'delivered_to' => $deliveredTo, 'success' => !empty($deliveredTo)];
     }
 
     /**
